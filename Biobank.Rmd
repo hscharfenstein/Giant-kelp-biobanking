@@ -1,0 +1,1270 @@
+---
+title: "Giant kelp biobank"
+author: "Hugo Scharfenstein"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+Analyses and figures for the giant kelp (*Macrocystis pyrifera*) gametophyte biobank at the
+Australian National Algae Culture Collection (ANACC). See `README.md` for how to run it.
+
+Input: `data/Applied Phycology - supplementary tables.xlsx`, sheets:
+
+* `Table S1`: one row per gametophyte culture recovered (female and male rows per individual)
+* `Table S2`: one row per individual attempted for spore release
+* `Table S4`: one row per growth-assay well (surface area on days 7 and 29;
+  absorbance and chlorophyll *a* fluorescence on day 29)
+
+# Object naming convention
+
+The following suffixes are used consistently throughout this script:
+
+| Suffix | Type |
+|--------|------|
+| `.df`   | Data frame / tibble |
+| `.plot` | ggplot2 or cowplot figure |
+| `.pal`  | Named colour palette vector |
+| `.vec`  | Lookup, filter or limits vector |
+| `.order` | Factor level order |
+| `.labs` | Axis label (plotmath expression) |
+| `.fn`   | Function |
+| `.theme` | ggplot2 theme |
+| `.legend` | Legend grob shared by a multi-panel figure |
+| `.list` | List (e.g. of models or settings) |
+| `.num`  | Single number (constant or derived value) |
+| `.tgle` | Toggle: a value switching what a section uses |
+| `.dir` / `.file` | Directory / file path |
+
+Names are lower-case words joined by underscores, followed by the suffix
+(e.g. `growth_rate_well.df`), and never start with a dot. Short-lived variables inside
+functions (`d`, `m`, `p`) have no suffix.
+
+---
+
+# Setup
+
+## Libraries
+
+```{r}
+# Data import
+library(readxl)
+
+# Data wrangling
+library(tidyverse)
+
+# Statistics
+library(broom)         # tidy
+library(lmerTest)      # lmer with Satterthwaite F-tests (loads lme4)
+library(DHARMa)        # simulated residual checks
+
+# Mapping
+library(ggOceanMaps)   # basemap
+library(ggspatial)     # geom_spatial_point, geom_spatial_label_repel, annotation_scale
+library(ggrepel)       # required by geom_spatial_label_repel
+
+# Visualisation
+library(scales)        # percent
+library(cowplot)       # ggdraw, draw_plot, plot_grid, get_legend
+library(writexl)       # write_xlsx (statistics tables)
+```
+
+## Directories
+
+Paths are relative to the repository root, where this file sits.
+
+```{r}
+tables.file <- file.path("data", "Applied Phycology - supplementary tables.xlsx")
+output.dir  <- "output"
+plot.dir    <- file.path(output.dir, "plots")
+stats.file  <- file.path(output.dir, "Statistical results.xlsx")
+
+dir.create(plot.dir, recursive = TRUE, showWarnings = FALSE)
+stopifnot(file.exists(tables.file))
+```
+
+## Toggles
+
+```{r}
+exclusion.tgle <- "exclude"   # "exclude" or "include" growth-experiment wells marked "Yes: ..." in Table S4
+stopifnot(exclusion.tgle %in% c("exclude", "include"))
+
+# Growth metrics shown in the boxplots over time, each with the days after seeding to show.
+# Metrics: area (surface area), OD (absorbance), chla (chlorophyll a fluorescence).
+# Leave a metric out to drop its panel; panels follow this order (A, B, ...).
+growth_plot.tgle <- list(
+  area = c(7, 29),
+  chla = 29)
+stopifnot(all(names(growth_plot.tgle) %in% c("area", "OD", "chla")))
+```
+
+## Populations and regions
+
+Site → genetic cluster for the 40 genotyped sites. Three biobanked sites were never
+genotyped (`4MC`, `BLA`, `HUO`) and take the cluster of their nearest genotyped site.
+
+```{r}
+AUS_cluster.pal <- c(
+  "Port Arthur (southeast TAS)"               = "#D9F0A3",
+  "Frederick Henry Bay (southeast TAS)"       = "#78C679",
+  "Derwent Estuary (southeast TAS)"           = "#31A354",
+  "D'Entrecasteaux Channel (southeast TAS)"   = "#006837",
+  "Actaeon Island (southeast TAS)"            = "#00281A",
+  "Eddystone (northeast TAS)"                 = "#A8DDD8",
+  "St Helens (northeast TAS)"                 = "#3CB5AE",
+  "Bridport (north TAS)"                      = "#B89FD4",
+  "Devonport (north TAS)"                     = "#5B1A8B",
+  "Arthur-Pieman (west TAS)"                  = "#0090D4",
+  "Bonney & Shipwreck Coasts (SA & west VIC)" = "#C2527A",
+  "East Gippsland (east VIC)"                 = "#5C0A28")
+cluster.order <- names(AUS_cluster.pal)
+
+# Legends: Bonney & Shipwreck Coasts listed last, its name broken onto a second line
+# before the brackets
+last_cluster.vec <- "Bonney & Shipwreck Coasts (SA & west VIC)"
+cluster_breaks.fn <- function(x) c(setdiff(x, last_cluster.vec), intersect(x, last_cluster.vec))
+cluster_label.fn  <- function(x) str_replace(x, "^Bonney & Shipwreck Coasts ", "Bonney & Shipwreck Coasts\n")
+
+genotyped_sites.df <- tribble(
+  ~site_ID, ~cluster,
+  "ROB", "Bonney & Shipwreck Coasts (SA & west VIC)",
+  "BCH", "Bonney & Shipwreck Coasts (SA & west VIC)",
+  "BLK", "Bonney & Shipwreck Coasts (SA & west VIC)",
+  "MAC", "Bonney & Shipwreck Coasts (SA & west VIC)",
+  "CLD", "Bonney & Shipwreck Coasts (SA & west VIC)",
+  "CBL", "Bonney & Shipwreck Coasts (SA & west VIC)",
+  "OTW", "Bonney & Shipwreck Coasts (SA & west VIC)",
+  "CON", "East Gippsland (east VIC)",
+  "PHK", "East Gippsland (east VIC)",
+  "DIP", "East Gippsland (east VIC)",
+  "SDP", "East Gippsland (east VIC)",
+  "LRA", "East Gippsland (east VIC)",
+  "WPT", "Arthur-Pieman (west TAS)",
+  "NEL", "Arthur-Pieman (west TAS)",
+  "TRH", "Arthur-Pieman (west TAS)",
+  "DEV", "Devonport (north TAS)",
+  "ULV", "Devonport (north TAS)",
+  "BPT", "Bridport (north TAS)",
+  "COB", "Eddystone (northeast TAS)",
+  "BCR", "Eddystone (northeast TAS)",
+  "GRG", "Eddystone (northeast TAS)",
+  "BBB", "St Helens (northeast TAS)",
+  "SHL", "St Helens (northeast TAS)",
+  "FAL", "St Helens (northeast TAS)",
+  "SFC", "Port Arthur (southeast TAS)",
+  "GDP", "Port Arthur (southeast TAS)",
+  "IOC", "Frederick Henry Bay (southeast TAS)",
+  "LSI", "Frederick Henry Bay (southeast TAS)",
+  "SLP", "Frederick Henry Bay (southeast TAS)",
+  "NUB", "Frederick Henry Bay (southeast TAS)",
+  "TIN", "Derwent Estuary (southeast TAS)",
+  "BMB", "Derwent Estuary (southeast TAS)",
+  "IRN", "Derwent Estuary (southeast TAS)",
+  "9PN", "D'Entrecasteaux Channel (southeast TAS)",
+  "QUA", "D'Entrecasteaux Channel (southeast TAS)",
+  "BLB", "D'Entrecasteaux Channel (southeast TAS)",
+  "PTI", "D'Entrecasteaux Channel (southeast TAS)",
+  "SIS", "Actaeon Island (southeast TAS)",
+  "ACT", "Actaeon Island (southeast TAS)",
+  "FSH", "Actaeon Island (southeast TAS)")
+
+ungenotyped_sites.df <- tribble(
+  ~site_ID, ~cluster,                                  ~nearest_genotyped, ~deg_dist,
+  "BLA",    "St Helens (northeast TAS)",               "BBB",              0.029,
+  "4MC",    "St Helens (northeast TAS)",               "SHL",              0.123,
+  "HUO",    "D'Entrecasteaux Channel (southeast TAS)", "9PN",              0.035)
+
+site_cluster.df <- bind_rows(genotyped_sites.df,
+                             dplyr::select(ungenotyped_sites.df, site_ID, cluster))
+
+# Workbook Region → short region label; regions ordered west to east
+region_lookup.vec <- c(
+  "South Australia"      = "southeast SA",
+  "Victoria - West"      = "west VIC",
+  "Victoria - East"      = "east VIC",
+  "Tasmania - West"      = "west TAS",
+  "Tasmania - North"     = "north TAS",
+  "Tasmania - Northeast" = "northeast TAS",
+  "Tasmania - Southeast" = "southeast TAS")
+region.order <- unname(region_lookup.vec)
+
+AUS_region.pal <- c(
+  "southeast SA"  = "#E8A0B8",
+  "west VIC"      = "#C2527A",
+  "east VIC"      = "#5C0A28",
+  "west TAS"      = "#0090D4",
+  "north TAS"     = "#5B1A8B",
+  "northeast TAS" = "#3CB5AE",
+  "southeast TAS" = "#31A354")
+stopifnot(setequal(names(AUS_region.pal), region.order))
+```
+
+## Shared themes, palettes and labels
+
+```{r}
+biobank.theme <- theme_bw() +
+  theme(panel.grid           = element_blank(),
+        panel.border         = element_rect(colour = "black", fill = NA, linewidth = 1),
+        legend.position      = "top",
+        legend.justification = "center",
+        legend.box           = "horizontal",
+        legend.box.just      = "bottom",
+        legend.title         = element_text(size = 12, colour = "black", face = "bold", hjust = 0.5),
+        legend.text          = element_text(size = 11, colour = "black"),
+        strip.background     = element_rect(fill = "white", colour = "black"),
+        strip.text           = element_text(size = 12, colour = "black", face = "bold"),
+        axis.title           = element_text(size = 12, colour = "black", face = "bold"),
+        axis.text            = element_text(size = 11, colour = "black"))
+
+angled_x.theme  <- theme(axis.text.x = element_text(size = 9, angle = 45, hjust = 1))
+no_legend.theme <- theme(legend.position = "none")
+
+method.pal       <- c("Drop" = "#4F97BA", "Submersion" = "#DDA83B")
+sex_shape.vec    <- c(Male = 16, Female = 1)
+
+area.labs <- bquote(bold("Surface area (" * mm^2 * ")"))
+OD.labs   <- bquote(bold("Absorbance (600 nm)"))
+chla.labs <- bquote(bold("Chlorophyll" ~ bolditalic(a) ~ "fluorescence (RFU)"))
+sgr.labs  <- bquote(bold("Specific growth rate (" * d^-1 * ")"))
+```
+
+## Shared functions
+
+```{r}
+# ── Checks ────────────────────────────────────────────────────────────────────
+# Stops (or warns) listing the offending IDs, if there are any
+check_ids.fn <- function(ids, message, fail = TRUE) {
+  ids <- sort(unique(ids[!is.na(ids)]))
+  if (!length(ids)) return(invisible())
+  txt <- paste0(message, paste(ids, collapse = ", "))
+  if (fail) stop(txt, call. = FALSE) else warning(txt, call. = FALSE)
+}
+
+# ── Workbook values ───────────────────────────────────────────────────────────
+# Workbook Region → short label, ignoring case and spacing ("Tasmania - South East" = "Tasmania - Southeast")
+region_short.fn <- function(x) {
+  key.fn <- function(s) {
+    s %>% str_squish() %>% str_to_lower() %>%
+      str_replace_all("\\s*-\\s*", " - ") %>%
+      str_replace_all("(south|north)\\s+(east|west)", "\\1\\2")
+  }
+  unname(region_lookup.vec[match(key.fn(x), key.fn(names(region_lookup.vec)))])
+}
+
+year_of.fn <- function(date) str_extract(as.character(date), "\\d{4}$")
+
+mean_or_na.fn <- function(x) if (all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)
+
+# ── Site axis faceted by region ───────────────────────────────────────────────
+# Site order and labels per region; regions with fewer than min_sites sites are padded
+# with empty columns so the facet is wide enough for its strip label
+facet_pad.fn <- function(site_totals, min_sites = 3) {
+  site_totals %>%
+    group_by(region) %>%
+    group_modify(~ {
+      n_pad <- max(0, min_sites - nrow(.x))
+      left  <- n_pad %/% 2
+      right <- n_pad - left
+      tibble(site_ID = c(sprintf("pad_left%d_%s", seq_len(left), .y$region),
+                         as.character(.x$site_ID),
+                         sprintf("pad_right%d_%s", seq_len(right), .y$region)),
+             label   = c(rep("", left), sprintf("%s (%s)", .x$location, .x$site_ID), rep("", right)),
+             is_pad  = c(rep(TRUE, left), rep(FALSE, nrow(.x)), rep(TRUE, right)))
+    }) %>%
+    ungroup() %>%
+    mutate(region = factor(region, levels = region.order))
+}
+
+# ── Paired male/female boxplots ───────────────────────────────────────────────
+# Each x category holds one box per colour group and sex; male boxes are filled,
+# female boxes open with a coloured outline
+box_gap.num <- 1.5   # gap between x categories, in box widths
+
+box_x.fn <- function(x_index, slot, n_slot) (x_index - 1) * (n_slot + box_gap.num) + slot
+
+paired_box.fn <- function(data, x, y, colour_by, pal, colour_name, y_lab,
+                          x_lab = "Population", panel = NULL) {
+  d <- data %>%
+    filter(!is.na(.data[[y]])) %>%
+    mutate(x_f    = droplevels(factor(.data[[x]])),
+           col    = droplevels(factor(.data[[colour_by]])),
+           .panel = if (is.null(panel)) factor("all") else droplevels(factor(.data[[panel]])),
+           key    = if (x == colour_by) as.integer(sex) else as.integer(col) * 10 + as.integer(sex)) %>%
+    group_by(.panel) %>%
+    mutate(slot = dense_rank(key), n_slot = max(slot)) %>%
+    ungroup() %>%
+    mutate(x_pos = box_x.fn(as.integer(x_f), slot, n_slot))
+
+  n_x <- nlevels(d$x_f)
+
+  # Panel extents, so axis breaks sit at each category's centre
+  extent.df <- d %>%
+    distinct(.panel, n_slot) %>%
+    reframe(x_pos = c(0.6, box_x.fn(n_x, n_slot, n_slot) + 0.4), .by = c(.panel, n_slot))
+
+  centre_breaks <- function(lim) {
+    n <- round((diff(lim) + 0.2 - box_gap.num * (n_x - 1)) / n_x)
+    (seq_len(n_x) - 1) * (n + box_gap.num) + (n + 1) / 2
+  }
+  jitter <- position_jitter(width = 0.12, height = 0, seed = 1)
+
+  p <- ggplot(d, aes(x = x_pos, y = .data[[y]])) +
+    geom_blank(data = extent.df, aes(x = x_pos), inherit.aes = FALSE) +
+    geom_boxplot(data = filter(d, sex == "Male"), aes(group = x_pos, fill = col),
+                 colour = "black", width = 0.8, outlier.shape = NA) +
+    geom_boxplot(data = filter(d, sex == "Female"), aes(group = x_pos, colour = col),
+                 fill = "white", width = 0.8, linewidth = 0.7, outlier.shape = NA) +
+    geom_point(data = filter(d, sex == "Male"), aes(shape = sex),
+               colour = "black", size = 0.7, alpha = 0.5, position = jitter) +
+    geom_point(data = filter(d, sex == "Female"), aes(shape = sex, colour = col),
+               size = 0.9, alpha = 0.8, position = jitter) +
+    scale_fill_manual(values = pal, name = colour_name, breaks = cluster_breaks.fn, labels = cluster_label.fn) +
+    scale_colour_manual(values = pal, guide = "none") +
+    scale_shape_manual(values = sex_shape.vec, name = "Gametophyte sex", drop = FALSE) +
+    scale_x_continuous(breaks = centre_breaks, labels = levels(d$x_f),
+                       expand = expansion(add = 0.3)) +
+    facet_grid(cols = vars(.panel), scales = "free_x", space = "free_x") +
+    labs(x = x_lab, y = y_lab) +
+    biobank.theme +
+    theme(legend.text = element_text(size = 10)) +
+    guides(fill  = guide_legend(title.position = "top", nrow = 3, order = 1),
+           shape = guide_legend(title.position = "top", ncol = 1, order = 2,
+                                override.aes = list(size = 3, colour = "black", alpha = 1)))
+
+  if (is.null(panel)) p <- p + theme(strip.background = element_blank(), strip.text = element_blank())
+  p
+}
+
+# ── Significance brackets ─────────────────────────────────────────────────────
+stars.fn <- function(p) case_when(p < 0.001 ~ "***", p < 0.01 ~ "**", p < 0.05 ~ "*", TRUE ~ "")
+
+# brackets: one row per significant pair with x, xend (box positions), y, tick and stars;
+# facet variables as columns place each bracket in its panel
+add_brackets.fn <- function(p, brackets) {
+  if (!nrow(brackets)) return(p)
+  p +
+    geom_segment(data = brackets, aes(x = x, xend = xend, y = y, yend = y),
+                 inherit.aes = FALSE, linewidth = 0.4) +
+    geom_segment(data = brackets, aes(x = x, xend = x, y = y, yend = y - tick),
+                 inherit.aes = FALSE, linewidth = 0.4) +
+    geom_segment(data = brackets, aes(x = xend, xend = xend, y = y, yend = y - tick),
+                 inherit.aes = FALSE, linewidth = 0.4) +
+    geom_text(data = brackets, aes(x = (x + xend) / 2, y = y + tick * 0.5, label = stars),
+              inherit.aes = FALSE, size = 5, vjust = 0)
+}
+
+# ── Saving ────────────────────────────────────────────────────────────────────
+save_pdf.fn <- function(plot, file, width, height) {
+  ggsave(plot = plot, file, path = plot.dir, width = width, height = height, units = "in", dpi = 1200)
+}
+```
+
+---
+
+# Data preparation
+
+## Spore release attempts
+
+Every individual attempted for spore release (Table S2); recovered means gametophytes
+were isolated from it.
+
+```{r}
+spore_release.df <- read_xlsx(tables.file, sheet = "Table S2") %>%
+  dplyr::select(region_long   = Region,
+                location      = `Site Name`,
+                site_ID       = `Site ID`,
+                sample_ID     = `Sample ID`,
+                sampling_date = `Sampling date`,
+                release_date  = `Spore release date`,
+                method        = `Spore release method`,
+                recovered     = `Gametophytes recovered`) %>%
+  filter(!is.na(sample_ID)) %>%
+  mutate(sample_year  = year_of.fn(sampling_date),
+         release_year = year_of.fn(release_date),
+         region       = factor(region_short.fn(region_long), levels = region.order),
+         outcome      = factor(dplyr::recode(recovered, Yes = "Recovered", No = "Not recovered"),
+                               levels = c("Recovered", "Not recovered")))
+
+check_ids.fn(spore_release.df$region_long[is.na(spore_release.df$region)],
+             "Unmatched Region values in Table S2: ")
+check_ids.fn(spore_release.df$recovered[is.na(spore_release.df$outcome)],
+             "Gametophytes recovered values other than Yes/No: ")
+stopifnot(!anyDuplicated(spore_release.df$sample_ID))
+
+# Attempts and recovery per sampling year, and in total
+spore_release.df %>%
+  bind_rows(mutate(spore_release.df, sample_year = "Total")) %>%
+  group_by(sample_year) %>%
+  summarise(sites     = n_distinct(site_ID),
+            attempted = n(),
+            recovered = sum(outcome == "Recovered"), .groups = "drop") %>%
+  mutate(pct_recovered = round(100 * recovered / attempted, 1))
+
+spore_release_site.df <- spore_release.df %>%
+  group_by(region, site_ID, location) %>%
+  summarise(attempted = n(),
+            recovered = sum(outcome == "Recovered"), .groups = "drop") %>%
+  mutate(pct_recovered = round(100 * recovered / attempted, 1)) %>%
+  arrange(region, desc(attempted))
+spore_release_site.df
+```
+
+## Biobank inventory
+
+`biobank_cultures.df` has one row per recovered culture (Table S1);
+`biobank_individuals.df` one row per individual, keeping columns that must agree between
+its female and male rows.
+
+```{r}
+biobank_cultures.df <- read_xlsx(tables.file, sheet = "Table S1") %>%
+  dplyr::select(state         = State,
+                region_long   = Region,
+                location      = `Site Name`,
+                site_ID       = `Site ID`,
+                sample_ID     = `Sample ID`,
+                sex           = `Gametophyte sex`,
+                latitude      = Latitude,
+                longitude     = Longitude,
+                sampling_date = `Sampling date`,
+                sequenced     = `Parental sporophyte sequenced?`,
+                heat_tol      = `Parental sporophyte heat tolerance assayed?`,
+                held          = `Culture currently in biobank?`) %>%
+  filter(!is.na(site_ID)) %>%
+  mutate(sex  = factor(str_to_sentence(sex), levels = c("Male", "Female")),
+         held = held == "Yes")
+
+stopifnot(!any(is.na(biobank_cultures.df$sex)),
+          !anyDuplicated(biobank_cultures.df[c("sample_ID", "sex")]))
+
+# Cultures recovered and currently held
+count(biobank_cultures.df, sex, held)
+
+individual_cols.vec <- c("state", "region_long", "location", "site_ID", "sample_ID",
+                         "latitude", "longitude", "sampling_date", "sequenced", "heat_tol")
+
+biobank_individuals.df <- biobank_cultures.df %>%
+  distinct(across(all_of(individual_cols.vec))) %>%
+  mutate(latitude      = as.numeric(latitude),
+         longitude     = as.numeric(longitude),
+         sample_year   = year_of.fn(sampling_date),
+         region        = factor(region_short.fn(region_long), levels = region.order),
+         heat_screened = heat_tol %in% "Yes (disk assay)")
+
+check_ids.fn(biobank_individuals.df$sample_ID[duplicated(biobank_individuals.df$sample_ID)],
+             "Female and male rows disagree on individual-level columns for: ")
+check_ids.fn(biobank_individuals.df$region_long[is.na(biobank_individuals.df$region)],
+             "Unmatched Region values in Table S1: ")
+
+site_label.df <- biobank_individuals.df %>%
+  distinct(site_ID, location) %>%
+  arrange(site_ID)
+check_ids.fn(site_label.df$site_ID[duplicated(site_label.df$site_ID)],
+             "Site IDs with more than one Location: ")
+check_ids.fn(site_label.df$location[duplicated(site_label.df$location)],
+             "Locations used by more than one site: ", fail = FALSE)
+```
+
+## Holdings per site and year
+
+One row per site × sampling year, with coordinates averaged per site.
+
+```{r}
+biobank_site_year.df <- biobank_individuals.df %>%
+  group_by(site_ID) %>%
+  mutate(latitude  = mean(latitude,  na.rm = TRUE),
+         longitude = mean(longitude, na.rm = TRUE)) %>%
+  group_by(state, region, location, site_ID, latitude, longitude, sample_year) %>%
+  summarise(individuals   = n(),
+            sequenced     = sum(str_starts(sequenced, "Yes"), na.rm = TRUE),
+            heat_screened = sum(heat_screened), .groups = "drop") %>%
+  left_join(site_cluster.df, by = "site_ID") %>%
+  mutate(sample_year = factor(sample_year),
+         cluster     = factor(cluster, levels = cluster.order))
+
+check_ids.fn(biobank_site_year.df$site_ID[is.na(biobank_site_year.df$cluster)],
+             "Sites with no cluster assignment: ")
+check_ids.fn(biobank_site_year.df$site_ID[is.na(biobank_site_year.df$latitude)],
+             "Sites without coordinates (omitted from the maps): ", fail = FALSE)
+
+holdings_summary.fn <- function(data, ...) {
+  data %>%
+    group_by(...) %>%
+    summarise(sites         = n_distinct(site_ID),
+              individuals   = sum(individuals),
+              sequenced     = sum(sequenced),
+              heat_screened = sum(heat_screened), .groups = "drop") %>%
+    mutate(pct_screened = round(100 * heat_screened / individuals, 1))
+}
+
+holdings_summary.fn(biobank_site_year.df, sample_year)
+holdings_summary.fn(biobank_site_year.df, cluster) %>% arrange(desc(individuals))
+holdings_summary.fn(biobank_site_year.df)
+
+# Heat-tolerance outcomes (only "Yes (disk assay)" counts as screened)
+count(biobank_individuals.df, heat_tol, name = "individuals")
+
+# Clusters with no biobank representation
+setdiff(cluster.order, as.character(unique(biobank_site_year.df$cluster)))
+```
+
+---
+
+# Spore release attempts per site
+
+Sites are ordered by region (west to east), then by number of individuals attempted.
+
+```{r}
+spore_release_axis.df <- facet_pad.fn(spore_release_site.df)
+
+spore_release_plot.df <- spore_release.df %>%
+  count(region, site_ID, outcome, name = "individuals") %>%
+  bind_rows(spore_release_axis.df %>%
+              filter(is_pad) %>%
+              transmute(region, site_ID,
+                        outcome     = factor("Recovered", levels = levels(spore_release.df$outcome)),
+                        individuals = NA_integer_)) %>%
+  mutate(site_ID = factor(site_ID, levels = spore_release_axis.df$site_ID))
+
+spore_release.plot <- ggplot(spore_release_plot.df,
+                             aes(x = site_ID, y = individuals, fill = region, alpha = outcome)) +
+  geom_col(colour = "black", width = 0.75, na.rm = TRUE, position = position_stack(reverse = TRUE)) +
+  geom_text(data = mutate(spore_release_site.df,
+                          site_ID = factor(site_ID, levels = spore_release_axis.df$site_ID)),
+            aes(x = site_ID, y = attempted, label = attempted),
+            inherit.aes = FALSE, vjust = -0.45, size = 3.2) +
+  scale_fill_manual(values = AUS_region.pal, guide = "none", drop = FALSE) +
+  scale_alpha_manual(values = c("Recovered" = 1, "Not recovered" = 0.3), drop = FALSE) +
+  scale_x_discrete(labels = setNames(spore_release_axis.df$label, spore_release_axis.df$site_ID)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  facet_grid(~ region, scales = "free_x", space = "free_x") +
+  labs(x = "Site", y = "Individuals attempted for spore release", alpha = NULL) +
+  biobank.theme +
+  angled_x.theme +
+  theme(strip.text = element_text(size = 10)) +
+  guides(alpha = guide_legend(override.aes = list(fill = "grey30")))
+spore_release.plot
+```
+
+---
+
+# Maps of the biobank
+
+One point per site, with point size on a common scale so the two maps are comparable.
+
+```{r}
+inset.theme <- biobank.theme +
+  theme(axis.ticks = element_blank(),
+        axis.title = element_blank(),
+        axis.text  = element_blank())
+
+map_label_regions.vec <- c("southeast SA", "west VIC", "east VIC", "west TAS", "north TAS")
+
+map_insets.list <- list(
+  list(region = "southeast TAS", limits = c(146.75, 148.25, -43.85, -42.65), box_padding = 0.55,
+       border = "dashed", width = 0.5, height = 0.34, x = 0.6275, y = 0.11),
+  list(region = "northeast TAS", limits = c(147.75, 149.25, -41.85, -40.65), box_padding = 0.45,
+       border = "solid",  width = 0.5, height = 0.30, x = 0.615,  y = 0.56))
+
+# One point per site, summed across sampling years
+sum_by_site.fn <- function(data) {
+  data %>%
+    group_by(state, region, location, site_ID, cluster, latitude, longitude) %>%
+    summarise(individuals = sum(individuals), .groups = "drop")
+}
+
+map_size.vec <- c(1, max(sum_by_site.fn(biobank_site_year.df)$individuals))
+
+map_points.fn <- function(data) {
+  list(ggspatial::geom_spatial_point(data = data,
+                                     aes(x = longitude, y = latitude, fill = region, size = individuals),
+                                     pch = 21),
+       scale_fill_manual(values = AUS_region.pal, drop = FALSE),
+       scale_size_continuous(limits = map_size.vec, range = c(1, 6)))
+}
+
+map_labels.fn <- function(data, box_padding) {
+  ggspatial::geom_spatial_label_repel(data = data,
+                                      aes(x = longitude, y = latitude, fill = region, label = site_ID),
+                                      size = 5, box.padding = box_padding, max.overlaps = Inf,
+                                      min.segment.length = 0, seed = 1, show.legend = FALSE)
+}
+
+main_map.fn <- function(data, label_regions = NULL) {
+  p <- basemap(limits = c(139, 151, -44.25, -36.25)) + map_points.fn(data)
+  if (!is.null(label_regions)) p <- p + map_labels.fn(filter(data, region %in% label_regions), 0.45)
+  p +
+    ggspatial::annotation_scale(location = "bl", style = "ticks", width_hint = 0.3) +
+    labs(x = "Longitude", y = "Latitude", fill = "Region", size = "Individuals biobanked") +
+    biobank.theme +
+    guides(fill = guide_legend(title.position = "top", nrow = 1, order = 1, override.aes = list(size = 3)),
+           size = guide_legend(title.position = "top", nrow = 1, order = 2, override.aes = list(fill = "black")))
+}
+
+inset_map.fn <- function(data, inset) {
+  d <- filter(data, region == inset$region)
+  if (!nrow(d)) stop("No sites in region '", inset$region, "': inset would be blank")
+  basemap(limits = inset$limits, rotate = TRUE, grid.col = NA) +
+    map_points.fn(d) +
+    map_labels.fn(d, inset$box_padding) +
+    ggspatial::annotation_scale(location = "bl", style = "ticks", width_hint = 0.2) +
+    inset.theme +
+    theme(panel.border = element_rect(colour = "black", fill = NA, linewidth = 1, linetype = inset$border)) +
+    guides(fill = "none", size = "none")
+}
+
+biobank_map.fn <- function(data, label_regions = NULL) {
+  fig <- ggdraw() + draw_plot(main_map.fn(data, label_regions), width = 0.75, height = 1, x = 0)
+  for (inset in map_insets.list) {
+    fig <- fig + draw_plot(inset_map.fn(data, inset),
+                           width = inset$width, height = inset$height, x = inset$x, y = inset$y)
+  }
+  fig
+}
+```
+
+## 2019
+
+The original IMAS collection (southeast and northeast Tasmania only, so all sites are in
+the insets).
+
+```{r}
+biobank_2019_map.plot <- biobank_site_year.df %>%
+  filter(sample_year == "2019") %>%
+  sum_by_site.fn() %>%
+  biobank_map.fn()
+biobank_2019_map.plot
+```
+
+## 2025
+
+The whole collection to 2025.
+
+```{r}
+biobank_2025_map.plot <- biobank_site_year.df %>%
+  sum_by_site.fn() %>%
+  biobank_map.fn(map_label_regions.vec)
+biobank_2025_map.plot
+```
+
+---
+
+# Holdings per site
+
+Individuals per site, coloured by genetic population. The striped part of each bar is
+the individuals whose parental sporophyte was assayed for heat tolerance.
+
+```{r}
+holdings.df <- biobank_individuals.df %>%
+  group_by(region, site_ID) %>%
+  summarise(total = n(), assayed = sum(heat_screened), .groups = "drop") %>%
+  left_join(site_label.df, by = "site_ID") %>%
+  left_join(site_cluster.df, by = "site_ID") %>%
+  mutate(cluster = factor(cluster, levels = cluster.order)) %>%
+  arrange(region, desc(total))
+check_ids.fn(holdings.df$site_ID[is.na(holdings.df$cluster)], "Sites with no cluster assignment: ")
+
+holdings_axis.df <- facet_pad.fn(dplyr::select(holdings.df, region, site_ID, location)) %>%
+  group_by(region) %>%
+  mutate(x = row_number()) %>%
+  ungroup() %>%
+  mutate(site = factor(site_ID, levels = site_ID))
+
+bar_half_width.num <- 0.375
+holdings_bar.df <- holdings.df %>%
+  left_join(dplyr::select(holdings_axis.df, site_ID, x), by = "site_ID") %>%
+  mutate(xmin = x - bar_half_width.num, xmax = x + bar_half_width.num)
+
+holdings_bar.df %>% summarise(sites = n(), individuals = sum(total), heat_assayed = sum(assayed))
+
+# Diagonal stripes clipped to each rectangle; spacing is the vertical gap between stripes,
+# rise how far a stripe climbs across the bar (data units)
+stripes.fn <- function(rects, spacing, rise) {
+  rects %>%
+    filter(ymax > ymin) %>%
+    rowwise() %>%
+    reframe(region = region, {
+      slope <- rise / (xmax - xmin)
+      y0    <- seq(ymin - rise, ymax, by = spacing)
+      lo    <- pmax(xmin, xmin + (ymin - y0) / slope)
+      hi    <- pmin(xmax, xmin + (ymax - y0) / slope)
+      keep  <- hi > lo
+      tibble(x    = lo[keep], y    = y0[keep] + slope * (lo[keep] - xmin),
+             xend = hi[keep], yend = y0[keep] + slope * (hi[keep] - xmin))
+    })
+}
+
+holdings_stripe.df <- holdings_bar.df %>%
+  transmute(region, xmin, xmax, ymin = 0, ymax = assayed) %>%
+  stripes.fn(spacing = max(holdings_bar.df$total) / 45, rise = max(holdings_bar.df$total) / 22)
+
+holdings.plot <- ggplot() +
+  geom_blank(data = holdings_axis.df, aes(x = site)) +
+  geom_rect(data = holdings_bar.df, aes(xmin = xmin, xmax = xmax, ymin = 0, ymax = total, fill = cluster),
+            colour = "black", linewidth = 0.3) +
+  # white under black, so stripes show on both dark and light fills
+  geom_segment(data = holdings_stripe.df, aes(x = x, y = y, xend = xend, yend = yend),
+               colour = "white", linewidth = 0.9) +
+  geom_segment(data = holdings_stripe.df, aes(x = x, y = y, xend = xend, yend = yend),
+               colour = "black", linewidth = 0.35) +
+  geom_rect(data = holdings_bar.df, aes(xmin = xmin, xmax = xmax, ymin = 0, ymax = total),
+            fill = NA, colour = "black", linewidth = 0.3) +
+  geom_text(data = holdings_bar.df, aes(x = x, y = total, label = total), vjust = -0.45, size = 3.2) +
+  scale_fill_manual(values = AUS_cluster.pal, name = "Population", breaks = cluster_breaks.fn, labels = cluster_label.fn, drop = TRUE) +
+  scale_x_discrete(labels = setNames(holdings_axis.df$label, holdings_axis.df$site_ID)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  facet_grid(~ region, scales = "free_x", space = "free_x") +
+  labs(x = "Site", y = "Individuals biobanked") +
+  biobank.theme +
+  angled_x.theme +
+  theme(strip.text  = element_text(size = 10),
+        legend.text = element_text(size = 10)) +
+  guides(fill = guide_legend(title.position = "top", nrow = 3))
+holdings.plot
+```
+
+---
+
+# Spore release method: drop vs submersion
+
+Descriptive only: submersion was used mostly in 2024 and drop almost only in 2025, with
+few sites using both, so method is confounded with batch, site and operator.
+
+```{r}
+spore_method.df <- spore_release.df %>%
+  filter(!is.na(method)) %>%
+  mutate(method  = factor(method, levels = c("Submersion", "Drop")),
+         success = outcome == "Recovered")
+
+success_rate.fn <- function(data, ...) {
+  data %>%
+    group_by(...) %>%
+    summarise(n = n(), successes = sum(success), .groups = "drop") %>%
+    mutate(rate = successes / n)
+}
+
+method_overall.df <- success_rate.fn(spore_method.df, method)
+method_year.df    <- success_rate.fn(spore_method.df, release_year, method)
+method_overall.df
+method_year.df
+success_rate.fn(spore_method.df, region, method)
+
+both_methods.vec <- spore_method.df %>%
+  group_by(site_ID) %>%
+  filter(n_distinct(method) > 1) %>%
+  pull(site_ID) %>%
+  unique()
+
+method_site.df <- spore_method.df %>%
+  filter(site_ID %in% both_methods.vec) %>%
+  success_rate.fn(site_ID, method, release_year)
+method_site.df
+```
+
+```{r}
+method_bars.fn <- function(data, x, x_lab, tag, legend = TRUE) {
+  dodge <- position_dodge(0.75)
+  ggplot(data, aes(.data[[x]], rate, fill = method)) +
+    geom_col(colour = "black", position = dodge, width = 0.7) +
+    geom_text(aes(y = 0.03, label = paste0(successes, "/", n)), position = dodge, size = 3.2) +
+    scale_fill_manual(values = method.pal, guide = if (legend) "legend" else "none") +
+    scale_y_continuous(labels = percent, limits = c(0, 1)) +
+    labs(x = x_lab, y = "Isolation success", fill = "Method", tag = tag) +
+    biobank.theme
+}
+
+spore_method.plot <- plot_grid(
+  method_bars.fn(method_overall.df, "method",       "Spore release method",       "A", legend = FALSE),
+  method_bars.fn(method_year.df,    "release_year", "Spore release year",         "B"),
+  method_bars.fn(method_site.df,    "site_ID",      "Site (both methods applied)", "C"),
+  nrow = 1, rel_widths = c(0.8, 1, 1), align = "h")
+spore_method.plot
+```
+
+---
+
+# Gametophyte growth experiment
+
+Data come from Table S4 of the supplementary tables (one row per well): surface area (SA)
+7 and 29 days after seeding, and absorbance (OD, 600 nm) and chlorophyll *a* fluorescence
+on day 29 (lid off, blank-corrected). Each culture (one parent, one sex) was grown in
+replicate wells, usually three. Wells marked "Yes: reason" in the Measurement excluded
+column (bacterial contamination, imaging issue or missing measurement) are removed from
+every timepoint when `exclusion.tgle` is `"exclude"`.
+
+## Data preparation
+
+```{r}
+assay_days.vec <- c(7, 29)
+first_day.num  <- min(assay_days.vec)
+last_day.num   <- max(assay_days.vec)
+
+# Table S4 holds one row per well; reshaped to one row per well and day. OD and
+# chlorophyll a exist for day 29 only, so they are NA on day 7
+growth_well.df <- read_xlsx(tables.file, sheet = "Table S4") %>%
+  rename_with(str_squish) %>%   # some headers contain line breaks
+  dplyr::select(unique_ID    = `Unique ID`,
+                site_ID      = `Site ID`,
+                sample_ID    = `Sample ID`,
+                plate_ID     = `Plate ID`,
+                well_ID      = `Well ID`,
+                sex          = `Gametophyte sex`,
+                date_sampled = `Date sampled`,
+                area_7       = starts_with("Surface area day 7"),
+                area_29      = starts_with("Surface area day 29"),
+                OD_29        = starts_with("Absorbance day 29"),
+                chla_29      = starts_with("Chlorophyll a fluorescence day 29"),
+                excluded     = `Measurement excluded`) %>%
+  filter(!is.na(sample_ID)) %>%
+  pivot_longer(c(area_7, area_29, OD_29, chla_29), names_to = c(".value", "day"),
+               names_sep = "_", names_transform = list(day = as.numeric)) %>%
+  filter(day %in% assay_days.vec) %>%
+  mutate(sex          = factor(str_to_sentence(sex), levels = c("Male", "Female")),
+         year_sampled = as.integer(year_of.fn(date_sampled))) %>%
+  left_join(site_cluster.df, by = "site_ID") %>%
+  mutate(cluster = factor(cluster, levels = cluster.order))
+
+check_ids.fn(growth_well.df$site_ID[is.na(growth_well.df$cluster)], "Sites with no cluster assignment: ")
+stopifnot(!anyDuplicated(growth_well.df[c("plate_ID", "well_ID", "day")]),
+          !any(is.na(growth_well.df$sex)))
+
+# A well flagged at any timepoint is removed from every timepoint
+excluded_wells.df <- growth_well.df %>%
+  filter(str_starts(excluded %>% replace_na(""), "Yes")) %>%
+  distinct(plate_ID, well_ID, excluded)
+cat(nrow(excluded_wells.df), "wells with measurements excluded:", exclusion.tgle, "\n")
+excluded_wells.df %>%
+  mutate(reason = str_extract_all(excluded, "(?<=Yes: )[^,]+")) %>%
+  unnest(reason) %>%
+  distinct(plate_ID, well_ID, reason) %>%
+  count(reason)
+if (exclusion.tgle == "exclude") {
+  growth_well.df <- anti_join(growth_well.df, excluded_wells.df, by = c("plate_ID", "well_ID"))
+}
+
+# Replicate wells averaged per culture and day
+growth_culture.df <- growth_well.df %>%
+  group_by(site_ID, sample_ID, sex, cluster, year_sampled, day) %>%
+  summarise(n_wells = n(),
+            area    = mean_or_na.fn(area),
+            OD      = mean_or_na.fn(OD),
+            chla    = mean_or_na.fn(chla), .groups = "drop") %>%
+  mutate(day_label = factor(paste("Day", day), levels = paste("Day", sort(unique(day)))),
+         region    = factor(str_match(as.character(cluster), "\\(([^)]+)\\)$")[, 2],
+                            levels = c("SA & west VIC", setdiff(region.order, c("southeast SA", "west VIC")))))
+stopifnot(!any(is.na(growth_culture.df$region)))
+
+count(growth_culture.df, day_label, sex)
+```
+
+## Boxplots over time
+
+```{r}
+growth_box.fn <- function(y, y_lab, data = growth_culture.df) {
+  paired_box.fn(data, "day", y, "cluster", AUS_cluster.pal, "Population", y_lab,
+                x_lab = "Days after seeding", panel = "region") +
+    scale_y_continuous(labels = if (y == "chla") label_comma() else waiver())
+}
+
+growth_labs.list <- list(area = area.labs, OD = OD.labs, chla = chla.labs)
+
+# One panel per metric in growth_plot.tgle, restricted to its days
+growth_box.list <- imap(growth_plot.tgle, function(days, y) {
+  growth_box.fn(y, growth_labs.list[[y]], data = filter(growth_culture.df, day %in% days))
+})
+
+growth_combined.plot <- plot_grid(
+  get_legend(growth_box.list[[1]]),
+  plot_grid(plotlist = lapply(growth_box.list, `+`, no_legend.theme),
+            ncol = 1, align = "v", axis = "lr", labels = LETTERS[seq_along(growth_box.list)]),
+  ncol = 1, rel_heights = c(0.12 * 3 / max(3, length(growth_box.list)), 1))
+growth_combined.plot
+```
+
+## Specific growth rate
+
+μ = ln(SA₂₉ / SA₇) / (29 − 7) for each well with SA on both days, then averaged over the
+replicate wells of each culture.
+
+```{r}
+growth_rate_well.df <- growth_well.df %>%
+  filter(!is.na(area), area > 0) %>%
+  group_by(plate_ID, well_ID) %>%
+  filter(n_distinct(day) == 2) %>%
+  summarise(across(c(site_ID, sample_ID, sex, cluster, year_sampled), first),
+            area_first = area[day == first_day.num],
+            area_last  = area[day == last_day.num], .groups = "drop") %>%
+  mutate(sgr   = (log(area_last) - log(area_first)) / (last_day.num - first_day.num),
+         plate = factor(plate_ID))
+
+growth_rate.df <- growth_rate_well.df %>%
+  group_by(site_ID, sample_ID, sex, cluster, year_sampled) %>%
+  summarise(n_wells = n(), sgr_sd = sd(sgr), sgr = mean(sgr), .groups = "drop")
+
+count(growth_rate.df, sex, n_wells)
+
+growth_rate.df %>%
+  group_by(cluster, sex) %>%
+  summarise(cultures = n(), median = median(sgr), mean = mean(sgr), sd = sd(sgr), .groups = "drop")
+```
+
+### Population differences
+
+Growth rate and chlorophyll *a* fluorescence on day 29 are analysed in the same way.
+Linear mixed-effects models, one per measure and sex, on per-well values: population and
+plate as fixed effects, parental sporophyte as a random intercept (grouping replicate wells).
+
+```{r}
+response.vec <- c(sgr  = "Specific growth rate (d-1)",
+                  chla = "Chlorophyll a fluorescence, day 29 (RFU)")
+
+chla_well.df <- growth_well.df %>%
+  filter(day == last_day.num, !is.na(chla)) %>%
+  transmute(plate_ID, well_ID, site_ID, sample_ID, sex, cluster, year_sampled, chla,
+            plate = factor(plate_ID))
+
+response_well.list <- list(sgr = growth_rate_well.df, chla = chla_well.df)
+
+model_grid.df <- expand_grid(measure = names(response.vec), sex = c("Female", "Male"))
+models.list <- map2(model_grid.df$measure, model_grid.df$sex, function(y, s) {
+  lmer(reformulate(c("cluster", "plate", "(1 | sample_ID)"), y),
+       data = droplevels(filter(response_well.list[[y]], sex == s)))
+}) %>%
+  set_names(paste(model_grid.df$measure, model_grid.df$sex, sep = "_"))
+```
+
+Model assumptions are checked with DHARMa scaled residuals (1000 simulations), which are
+uniform for a well-specified model. With several hundred wells, small departures can be
+significant, so read the tests with the plots.
+
+```{r}
+dharma.list <- lapply(models.list, simulateResiduals, n = 1000, seed = 123)
+
+dharma.df <- imap_dfr(dharma.list, function(sim, id) {
+  tibble(model        = id,
+         n_wells      = length(sim$scaledResiduals),
+         uniformity_p = testUniformity(sim, plot = FALSE)$p.value,
+         dispersion_p = testDispersion(sim, plot = FALSE)$p.value,
+         outliers_p   = testOutliers(sim, type = "bootstrap", plot = FALSE)$p.value)
+}) %>%
+  separate(model, c("measure", "sex"), sep = "_")
+dharma.df
+
+for (id in names(dharma.list)) {
+  sim <- dharma.list[[id]]
+  mf  <- model.frame(models.list[[id]])
+  plot(sim, title = paste("DHARMa residuals:", id))
+  par(mfrow = c(1, 2))
+  plotResiduals(sim, form = mf$plate,   xlab = "Plate",      main = id)
+  plotResiduals(sim, form = mf$cluster, xlab = "Population", main = id)
+  par(mfrow = c(1, 1))
+}
+```
+
+Type III F-tests with Satterthwaite's degrees of freedom, and variance components.
+
+```{r}
+model_anova.df <- imap_dfr(models.list, function(m, id) {
+  as.data.frame(anova(m)) %>%
+    rownames_to_column("term") %>%
+    mutate(model = id, n_wells = nobs(m), n_cultures = ngrps(m)[["sample_ID"]], .before = 1)
+}) %>%
+  separate(model, c("measure", "sex"), sep = "_")
+model_anova.df
+
+variance.df <- imap_dfr(models.list, function(m, id) {
+  as.data.frame(VarCorr(m)) %>% transmute(model = id, group = grp, sd = sdcor)
+}) %>%
+  separate(model, c("measure", "sex"), sep = "_")
+variance.df
+```
+
+### Culture summaries
+
+Replicate wells are averaged per culture. Male and female cultures are not compared
+statistically: males grow as a dense clump and females as loose filaments, so differences
+in surface area, growth rate and fluorescence between sexes partly reflect growth form.
+
+```{r}
+culture_response.df <- growth_rate.df %>%
+  dplyr::select(site_ID, sample_ID, sex, cluster, year_sampled, sgr) %>%
+  full_join(growth_culture.df %>%
+              filter(day == last_day.num, !is.na(chla)) %>%
+              dplyr::select(site_ID, sample_ID, sex, cluster, year_sampled, chla),
+            by = c("site_ID", "sample_ID", "sex", "cluster", "year_sampled"))
+
+culture_summary.df <- culture_response.df %>%
+  pivot_longer(c(sgr, chla), names_to = "measure", values_to = "value") %>%
+  filter(!is.na(value)) %>%
+  group_by(measure, cluster, sex) %>%
+  summarise(cultures = n(), median = median(value), mean = mean(value), sd = sd(value),
+            .groups = "drop")
+culture_summary.df
+```
+
+### Figure: growth rate and chlorophyll *a*
+
+```{r}
+stats_text_size.num <- 4.5   # statistics printed inside plot panels (mm)
+
+# Population F-test from the mixed model of each sex, printed in the corner of each facet
+population_label.fn <- function(y) {
+  model_anova.df %>%
+    filter(measure == y, term == "cluster") %>%
+    transmute(.panel = factor(sex, levels = levels(culture_response.df$sex)),
+              label  = sprintf('paste("Population: ", italic(F)[%d*","*%d], " = %.2f, ", italic(p), "%s")',
+                               NumDF, round(DenDF), `F value`,
+                               if_else(`Pr(>F)` < 0.001, " < 0.001",
+                                       sprintf(" = %.3f", `Pr(>F)`))))
+}
+
+response_box.fn <- function(y, y_lab, zero_line = FALSE, y_labels = waiver()) {
+  d <- filter(culture_response.df, !is.na(.data[[y]]))
+
+  p <- paired_box.fn(d, "cluster", y, "cluster", AUS_cluster.pal, "Population", y_lab,
+                     panel = "sex") +
+    geom_text(data = population_label.fn(y), aes(label = label), x = -Inf, y = Inf,
+              hjust = -0.03, vjust = 1.4, size = stats_text_size.num, parse = TRUE, inherit.aes = FALSE) +
+    scale_y_continuous(labels = y_labels, expand = expansion(mult = c(0.05, 0.15))) +
+    theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+  if (zero_line) p <- p + geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40")
+  p
+}
+
+growth_rate.plot <- response_box.fn("sgr", sgr.labs, zero_line = TRUE)
+chla_day29.plot  <- response_box.fn("chla", chla.labs, y_labels = label_comma())
+```
+
+## Chlorophyll *a* and absorbance against surface area
+
+Linear regressions per sex and day (sexes are not compared; see Culture summaries).
+Cultures from the same site or parent are not fully independent, so p-values are indicative.
+
+```{r}
+area_fit.fn <- function(y) {
+  growth_culture.df %>%
+    filter(!is.na(area), !is.na(.data[[y]])) %>%
+    group_by(day_label, sex) %>%
+    group_modify(~ {
+      m <- lm(reformulate("area", y), data = .x)
+      t <- tidy(m)
+      tibble(n = nobs(m), intercept = t$estimate[1], slope = t$estimate[2],
+             r2 = summary(m)$r.squared, p = t$p.value[2])
+    }) %>%
+    ungroup() %>%
+    mutate(p_txt = if_else(p < 1e-4, "p < 0.0001", sprintf("p = %.4f", p)),
+           label = sprintf('"y = %s %s %sx, " * R^2 == "%.3f" * ", %s, n = %d"',
+                           signif(intercept, 3), if_else(slope < 0, "-", "+"),
+                           signif(abs(slope), 3), r2, p_txt, n))
+}
+
+area_regression.fn <- function(y, y_lab) {
+  fit <- area_fit.fn(y)
+  print(fit)
+  growth_culture.df %>%
+    filter(!is.na(area), !is.na(.data[[y]])) %>%
+    ggplot(aes(x = area, y = .data[[y]])) +
+    geom_point(aes(fill = cluster), pch = 21, colour = "black", size = 1.8, alpha = 0.8) +
+    geom_smooth(method = "lm", formula = y ~ x, colour = "black", linewidth = 0.8) +
+    geom_text(data = fit, aes(label = label), x = -Inf, y = Inf, hjust = -0.03,
+              vjust = 1.5, size = stats_text_size.num, parse = TRUE, inherit.aes = FALSE) +
+    scale_fill_manual(values = AUS_cluster.pal, name = "Population", breaks = cluster_breaks.fn, labels = cluster_label.fn) +
+    scale_y_continuous(labels = if (y == "chla") label_comma() else waiver(),
+                       expand = expansion(mult = c(0.05, 0.15))) +
+    facet_grid(day_label ~ sex) +
+    labs(x = area.labs, y = y_lab) +
+    biobank.theme +
+    theme(legend.text = element_text(size = 10)) +
+    guides(fill = guide_legend(title.position = "top", nrow = 3, override.aes = list(size = 3, alpha = 1)))
+}
+
+chla_area.plot <- area_regression.fn("chla", chla.labs)
+chla_area.plot
+
+# Figure: growth rate (A) and chlorophyll a (B) by population, and chlorophyll a against
+# surface area (C), each faceted by sex
+growth_chla.plot <- plot_grid(
+  get_legend(growth_rate.plot + guides(shape = "none")),   # sex is shown by the facets
+  plot_grid(growth_rate.plot + no_legend.theme + labs(x = NULL),
+            chla_day29.plot  + no_legend.theme,
+            chla_area.plot   + no_legend.theme + facet_grid(~ sex, scales = "free_x"),
+            ncol = 1, align = "v", axis = "lr", labels = c("A", "B", "C")),
+  ncol = 1, rel_heights = c(0.12, 1))
+growth_chla.plot
+
+OD_area.plot <- area_regression.fn("OD", OD.labs)
+OD_area.plot
+```
+
+## Culture age: sites sampled in 2019 and 2024
+
+ACT, PTI and SHL have parents from both 2019 and 2024, comparing gametophytes ~7 and ~2
+years in culture. Culture age is confounded with parent and culture history.
+
+```{r}
+multi_year_sites.vec <- growth_culture.df %>%
+  distinct(site_ID, year_sampled) %>%
+  count(site_ID) %>%
+  filter(n > 1) %>%
+  pull(site_ID)
+
+culture_age.df <- growth_rate.df %>%
+  dplyr::select(site_ID, sample_ID, sex, year_sampled, sgr) %>%
+  full_join(growth_culture.df %>%
+              filter(day == last_day.num) %>%
+              dplyr::select(site_ID, sample_ID, sex, year_sampled, chla),
+            by = c("site_ID", "sample_ID", "sex", "year_sampled")) %>%
+  filter(site_ID %in% multi_year_sites.vec) %>%
+  mutate(year_sampled = factor(year_sampled))
+
+# Year effect allowing for site, fitted separately for each sex (sequential ANOVA)
+culture_age_anova.fn <- function(y) {
+  lapply(c("Male", "Female"), function(s) {
+    m <- lm(reformulate(c("site_ID", "year_sampled"), y),
+            data = filter(culture_age.df, sex == s, !is.na(.data[[y]])))
+    tidy(anova(m)) %>%
+      filter(term != "Residuals") %>%
+      mutate(measure = y, sex = s, n = nobs(m), .before = 1)
+  }) %>%
+    bind_rows()
+}
+bind_rows(culture_age_anova.fn("sgr"), culture_age_anova.fn("chla"))
+```
+
+Within each site and sex, years are compared with a Wilcoxon rank-sum test (unadjusted).
+
+```{r}
+sex_offset.vec <- c(Male = -0.12, Female = 0.12)   # x nudge so the sexes do not overlap
+
+culture_age_long.df <- culture_age.df %>%
+  pivot_longer(c(sgr, chla), names_to = "measure", values_to = "value") %>%
+  filter(!is.na(value)) %>%
+  left_join(site_label.df, by = "site_ID") %>%
+  mutate(site    = factor(location, levels = site_label.df$location[site_label.df$site_ID %in% site_ID]),
+         measure = factor(measure, levels = c("sgr", "chla"),
+                          labels = c("bold(Specific~growth~rate~(d^-1))",
+                                     "bold(Chlorophyll~bolditalic(a)~fluorescence~(RFU))")),
+         x       = as.integer(year_sampled) + sex_offset.vec[as.character(sex)])
+
+culture_age_mean.df <- culture_age_long.df %>%
+  group_by(measure, site, year_sampled, sex, x) %>%
+  summarise(n = n(), mean = mean(value), sd = sd(value), .groups = "drop")
+culture_age_mean.df
+
+culture_age_test.df <- culture_age_long.df %>%
+  group_by(measure, site, sex) %>%
+  filter(n_distinct(year_sampled) == 2) %>%
+  summarise(p = suppressWarnings(wilcox.test(value ~ year_sampled)$p.value), .groups = "drop") %>%
+  mutate(stars = stars.fn(p))
+culture_age_test.df
+
+culture_age_bracket.df <- culture_age_test.df %>%
+  filter(stars != "") %>%
+  left_join(culture_age_long.df %>%
+              mutate(span = diff(range(value)), .by = measure) %>%
+              summarise(top = max(value), span = first(span), .by = c(measure, site)),
+            by = c("measure", "site")) %>%
+  mutate(x    = 1 + sex_offset.vec[as.character(sex)],
+         xend = 2 + sex_offset.vec[as.character(sex)],
+         y    = top + span * if_else(sex == "Male", 0.06, 0.14),   # male brackets below female
+         tick = span * 0.02)
+
+culture_age_panel.fn <- function(m) {
+  p <- ggplot(filter(culture_age_mean.df, measure == m), aes(x = x, shape = sex)) +
+    geom_point(data = filter(culture_age_long.df, measure == m), aes(y = value),
+               colour = "grey55", size = 1.6,
+               position = position_jitter(width = 0.04, height = 0, seed = 1)) +
+    geom_errorbar(aes(ymin = mean - sd, ymax = mean + sd), width = 0.08, linewidth = 0.6) +
+    geom_point(aes(y = mean), size = 3.5, stroke = 1.2) +
+    scale_shape_manual(values = sex_shape.vec, name = "Gametophyte sex") +
+    scale_x_continuous(breaks = 1:2, labels = levels(culture_age_long.df$year_sampled),
+                       expand = expansion(add = 0.35)) +
+    facet_grid(~ site) +
+    scale_y_continuous(labels = label_comma()) +
+    labs(x = "Year sampled", y = parse(text = m)) +
+    biobank.theme
+  add_brackets.fn(p, filter(culture_age_bracket.df, measure == m))
+}
+
+culture_age_panels.list <- lapply(levels(culture_age_long.df$measure), culture_age_panel.fn)
+
+culture_age.plot <- plot_grid(
+  get_legend(culture_age_panels.list[[1]]),
+  plot_grid(culture_age_panels.list[[1]] + no_legend.theme + labs(x = NULL),
+            culture_age_panels.list[[2]] + no_legend.theme,
+            ncol = 1, align = "v", axis = "lr", labels = c("A", "B")),
+  ncol = 1, rel_heights = c(0.08, 1))
+culture_age.plot
+```
+
+---
+
+# Save plots
+
+```{r}
+regression_height.num <- 2.5 + 4.5 * n_distinct(growth_culture.df$day_label[!is.na(growth_culture.df$chla)])
+
+save_pdf.fn(spore_release.plot,    "Spore release attempts per site.pdf",                 15, 7.5)
+save_pdf.fn(biobank_2019_map.plot, "Giant kelp biobank 2019.pdf",                         15, 12.5)
+save_pdf.fn(biobank_2025_map.plot, "Giant kelp biobank 2025.pdf",                         15, 12.5)
+save_pdf.fn(holdings.plot,         "Biobank holdings per site.pdf",                       15, 7.5)
+save_pdf.fn(spore_method.plot,     "Gametophyte isolation method comparison.pdf",         15, 5)
+growth_file.vec <- c(area = "surface area", OD = "absorbance", chla = "chlorophyll fluorescence")
+iwalk(growth_box.list, ~ save_pdf.fn(.x, paste0("Gametophyte growth - ", growth_file.vec[[.y]], ".pdf"), 15, 6))
+save_pdf.fn(growth_combined.plot,  "Gametophyte growth - combined.pdf",                   15, 1 + 4.5 * length(growth_box.list))
+save_pdf.fn(growth_chla.plot,      "Gametophyte growth - growth rate and chlorophyll.pdf", 12.5, 15)
+save_pdf.fn(chla_area.plot,        "Gametophyte growth - chlorophyll vs surface area.pdf", 14, regression_height.num)
+save_pdf.fn(OD_area.plot,          "Gametophyte growth - absorbance vs surface area.pdf",  14, regression_height.num)
+save_pdf.fn(culture_age.plot,      "Gametophyte growth - sites sampled 2019 and 2024.pdf", 10, 7.5)
+```
+
+---
+
+# Save statistics tables
+
+All statistical results in one workbook (one sheet per table) for the manuscript.
+
+```{r}
+measure_name.fn <- function(x) {
+  x <- as.character(x)
+  case_when(x %in% names(response.vec) ~ response.vec[x],
+            str_detect(x, "growth")      ~ unname(response.vec["sgr"]),
+            str_detect(x, "Chlorophyll") ~ unname(response.vec["chla"]),
+            TRUE                         ~ x)
+}
+
+area_regression.df <- bind_rows(
+  mutate(area_fit.fn("chla"), response = "Chlorophyll a fluorescence (RFU)"),
+  mutate(area_fit.fn("OD"),   response = "Absorbance (600 nm)")) %>%
+  dplyr::select(response, day = day_label, sex, n, intercept, slope, r2, p)
+
+stats_tables.list <- list(
+  "Population models"        = model_anova.df %>%
+    mutate(measure = measure_name.fn(measure)) %>%
+    dplyr::select(measure, sex, n_wells, n_cultures, term, num_df = NumDF, den_df = DenDF,
+                  F = `F value`, p = `Pr(>F)`),
+  "Variance components"      = mutate(variance.df, measure = measure_name.fn(measure)),
+  "DHARMa checks"            = mutate(dharma.df, measure = measure_name.fn(measure)),
+  "Culture summary"          = culture_summary.df %>%
+    mutate(measure = measure_name.fn(measure)) %>%
+    dplyr::select(measure, population = cluster, sex, cultures, median, mean, sd),
+  "Regressions vs SA"        = area_regression.df,
+  "Culture age models"       = bind_rows(culture_age_anova.fn("sgr"), culture_age_anova.fn("chla")) %>%
+    mutate(measure = measure_name.fn(measure)) %>%
+    dplyr::select(measure, sex, n, term, df, sum_sq = sumsq, mean_sq = meansq, F = statistic, p = p.value),
+  "Culture age means"        = culture_age_mean.df %>%
+    mutate(measure = measure_name.fn(measure)) %>%
+    dplyr::select(measure, site, year_sampled, sex, n, mean, sd),
+  "Culture age Wilcoxon"     = culture_age_test.df %>%
+    mutate(measure = measure_name.fn(measure)) %>%
+    dplyr::select(measure, site, sex, p))
+
+stats_tables.list <- lapply(stats_tables.list, function(d) mutate(d, across(where(is.factor), as.character)))
+write_xlsx(stats_tables.list, stats.file)
+```
+
+---
+
+# Session info
+
+```{r}
+sessionInfo()
+```
