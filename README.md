@@ -2,7 +2,7 @@
 
 R analyses for:
 
-> Schwoerbel J, Scharfenstein H, Layton C, Iha C,  Nardelli A, Silke H & Willis A. Establishing an Australian giant kelp gametophyte biobank including phenotypic characterization. *Journal of Applied Phycology* (in review).
+> Schwoerbel J, Scharfenstein H, Layton C, Iha C,  Nardelli A, Silke H & Willis A. Establishing an Australian giant kelp gametophyte biobank including phenotypic characterization. *Applied Phycology* (in review).
 
 The giant kelp (*Macrocystis pyrifera*) gametophyte biobank is maintained at the Australian National Algae Culture Collection (ANACC), CSIRO, Hobart. `Biobank.Rmd` summarises the biobank holdings and analyses a gametophyte growth assay (surface area growth and chlorophyll *a* fluorescence).
 
